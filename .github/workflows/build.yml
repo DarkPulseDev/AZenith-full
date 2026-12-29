@@ -1,0 +1,404 @@
+name: AZenith
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build.yml"
+      - ".github/scripts/**"
+      - "manager/**"
+      - "archconfig/**"
+      - "archdaemon/**"
+      - "sysdaemon/**"
+      - "mainfiles/**"
+      - "version"
+      - "version_type"
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  lint-shellcheck:
+    name: Lint mainfiles (ShellCheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+
+      - name: Run ShellCheck on mainfiles/*.sh
+        run: |
+          shellcheck --version
+          shellcheck mainfiles/*.sh
+
+  build-rust:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Daemon
+            dir: archdaemon
+            bin: azenith-service
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Verify Module
+        run: bash .github/scripts/verify.sh
+
+      - name: Determine Build Type
+        id: build_type
+        run: |
+          V_TYPE=$(cat version_type | tr -d '\n\r ')
+          echo "V_TYPE=$V_TYPE" >> $GITHUB_ENV
+          if [ "$V_TYPE" == "experimental" ]; then
+            echo "RUST_PROFILE=debug" >> $GITHUB_ENV
+          else
+            echo "RUST_PROFILE=release" >> $GITHUB_ENV
+          fi
+          echo "Build mode set to: $V_TYPE"
+
+      - name: NDK Setup
+        uses: nttld/setup-ndk@v1.6.0
+        with:
+          ndk-version: r30
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - name: Cache Cargo (${{ matrix.dir }})
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/cargo-ndk
+            ${{ matrix.dir }}/target
+          key: ${{ runner.os }}-cargo-${{ matrix.dir }}-${{ hashFiles(format('{0}/Cargo.lock', matrix.dir), format('{0}/Cargo.toml', matrix.dir)) }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.dir }}-
+
+      - name: Install cargo-ndk
+        run: |
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk
+          fi
+
+      - name: Build screenrec runtime (.so + .dex)
+        if: matrix.dir == 'archdaemon'
+        working-directory: ./archdaemon/screenrec
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+          mkdir -p out target/dex-build
+          cp target/aarch64-linux-android/release/libazenith_screenrec.so out/libazenith_screenrec_arm64.so
+          cp target/armv7-linux-androideabi/release/libazenith_screenrec.so out/libazenith_screenrec_arm32.so
+          ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          D8_JAR=$(ls -1 "$ANDROID_HOME"/build-tools/*/lib/d8.jar | sort -V | tail -n 1)
+          javac --release 11 -cp "$ANDROID_JAR" -d target/dex-build \
+            java/zx/azenith/screenrec/ScreenRecMain.java
+          java -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 26 --output target/dex-build \
+            target/dex-build/zx/azenith/screenrec/*.class
+          cp target/dex-build/classes.dex out/azenith_screenrec.dex
+          ls -lh out/
+
+      - name: Build gamelist dex
+        if: matrix.dir == 'archdaemon'
+        run: |
+          mkdir -p archdaemon/gamelist/out archdaemon/gamelist/target/dex-build
+          ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          D8_JAR=$(ls -1 "$ANDROID_HOME"/build-tools/*/lib/d8.jar | sort -V | tail -n 1)
+          javac --release 11 -cp "$ANDROID_JAR" -d archdaemon/gamelist/target/dex-build \
+            archdaemon/gamelist/java/zx/azenith/gamelist/GameListMain.java
+          java -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 26 --output archdaemon/gamelist/target/dex-build \
+            archdaemon/gamelist/target/dex-build/zx/azenith/gamelist/*.class
+          cp archdaemon/gamelist/target/dex-build/classes.dex archdaemon/gamelist/out/azenith_gamelist.dex
+          ls -lh archdaemon/gamelist/out/
+
+      - name: Compile ${{ matrix.name }}
+        working-directory: ./${{ matrix.dir }}
+        run: |
+          if [ "$V_TYPE" == "experimental" ]; then
+            cargo ndk -t arm64-v8a -t armeabi-v7a build
+          else
+            RUSTFLAGS="-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--as-needed" \
+              cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+            LLVM_STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+            "$LLVM_STRIP" --strip-all --remove-section=.comment \
+              "target/aarch64-linux-android/release/${{ matrix.bin }}" \
+              "target/armv7-linux-androideabi/release/${{ matrix.bin }}"
+          fi
+
+      - name: Upload ${{ matrix.name }} Artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: rust-${{ matrix.dir }}
+          path: |
+            ${{ matrix.dir }}/target/aarch64-linux-android/${{ env.RUST_PROFILE }}/${{ matrix.bin }}
+            ${{ matrix.dir }}/target/armv7-linux-androideabi/${{ env.RUST_PROFILE }}/${{ matrix.bin }}
+          retention-days: 1
+          if-no-files-found: error
+
+  build-sysdaemon:
+    name: Build AZenith Binder Monitor
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Verify Module
+        run: bash .github/scripts/verify.sh
+
+      - name: Determine Build Type
+        id: build_type
+        run: |
+          V_TYPE=$(cat version_type | tr -d '\n\r ')
+          echo "V_TYPE=$V_TYPE" >> $GITHUB_ENV
+          if [ "$V_TYPE" == "experimental" ]; then
+            echo "RUST_PROFILE=debug" >> $GITHUB_ENV
+          else
+            echo "RUST_PROFILE=release" >> $GITHUB_ENV
+          fi
+          echo "Build mode set to: $V_TYPE"
+
+      - name: NDK Setup
+        uses: nttld/setup-ndk@v1.6.0
+        with:
+          ndk-version: r30
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - name: Cache Cargo (sysdaemon)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/cargo-ndk
+            sysdaemon/target
+          key: ${{ runner.os }}-cargo-sysdaemon-${{ hashFiles('sysdaemon/Cargo.lock', 'sysdaemon/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-sysdaemon-
+
+      - name: Install cargo-ndk
+        run: |
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk
+          fi
+
+      - name: Compile AZenith Binder Monitor
+        working-directory: ./sysdaemon
+        run: |
+          if [ "$V_TYPE" == "experimental" ]; then
+            cargo ndk -t arm64-v8a -t armeabi-v7a build
+          else
+            RUSTFLAGS="-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--as-needed" \
+              cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+            LLVM_STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+            "$LLVM_STRIP" --strip-all --remove-section=.comment \
+              "target/aarch64-linux-android/release/azenith-appmonitoring" \
+              "target/armv7-linux-androideabi/release/azenith-appmonitoring"
+          fi
+
+      - name: Upload AZenith Binder Monitor Artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: rust-sysdaemon
+          path: |
+            sysdaemon/target/aarch64-linux-android/${{ env.RUST_PROFILE }}/azenith-appmonitoring
+            sysdaemon/target/armv7-linux-androideabi/${{ env.RUST_PROFILE }}/azenith-appmonitoring
+          retention-days: 1
+          if-no-files-found: error
+
+  build-manager:
+    name: Build Manager APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Verify Module
+        run: bash .github/scripts/verify.sh
+
+      - name: Copy changelog file
+        run: bash .github/scripts/changelog.sh
+
+      - name: Determine Build Type
+        id: build_type
+        run: |
+          V_TYPE=$(cat version_type | tr -d '\n\r ')
+          echo "V_TYPE=$V_TYPE" >> $GITHUB_ENV
+          echo "Build mode set to: $V_TYPE"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - name: Cache Gradle (manager)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-manager-${{ hashFiles('manager/**/*.gradle*', 'manager/gradle/libs.versions.toml', 'manager/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-manager-
+
+      - name: Decode keystore
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+        run: echo "$KEYSTORE" | base64 -d > manager/app/azenith.jks
+
+      - name: Build Manager APK
+        working-directory: ./manager
+        run: |
+          chmod +x ./gradlew
+          if [ "$V_TYPE" == "experimental" ]; then
+            ./gradlew clean assembleDebug
+          else
+            ./gradlew clean assembleRelease
+          fi
+        env:
+          KS_PWD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+
+      - name: Cleanup Temporary Keystore
+        if: always()
+        run: rm -f manager/app/azenith.jks
+
+      - name: Rename and Verify Manager APK
+        run: |
+          APK_PATH=$(find manager/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "Error: Manager APK not found!" >&2
+            exit 1
+          fi
+          VERSION=$(tr -d '\n\r ' < version)
+          VERSION_TYPE=$(tr -d '\n\r ' < version_type)
+          VERSION_CODE=$(git rev-list HEAD --count)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          APK_DIR=$(dirname "$APK_PATH")
+          RENAMED_APK="${APK_DIR}/AZenith-${VERSION}-${VERSION_CODE}-${SHORT_SHA}-${VERSION_TYPE}.apk"
+          mv "$APK_PATH" "$RENAMED_APK"
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$RENAMED_APK"
+          echo "APK_PATH=$RENAMED_APK" >> "$GITHUB_ENV"
+          ls -lh "$RENAMED_APK"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: azenith-apk
+          path: manager/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - name: Report APK Size
+        run: |
+          python3 - <<'EOF'
+          import zipfile, os, glob, collections
+          apk = glob.glob('manager/app/build/outputs/apk/**/*.apk', recursive=True)[0]
+          z = zipfile.ZipFile(apk)
+          print(f'APK_REPORT file={os.path.basename(apk)} apk_bytes={os.path.getsize(apk)}')
+          cat = collections.defaultdict(lambda: [0, 0])
+          for i in z.infolist():
+              n = i.filename
+              if n.endswith('.dex'): k = 'dex'
+              elif n.startswith('lib/'): k = 'lib'
+              elif n.startswith('assets/'): k = 'assets'
+              elif n == 'resources.arsc': k = 'arsc'
+              elif n.startswith('res/'): k = 'res'
+              elif n.startswith('META-INF/'): k = 'meta'
+              else: k = 'other'
+              cat[k][0] += i.compress_size
+              cat[k][1] += i.file_size
+          for k in ['dex', 'lib', 'assets', 'arsc', 'res', 'meta', 'other']:
+              print(f'APK_REPORT {k} packed={cat[k][0]} stored={cat[k][1]}')
+          for i in sorted(z.infolist(), key=lambda x: -x.compress_size)[:30]:
+              print(f'APK_REPORT entry packed={i.compress_size} stored={i.file_size} {i.filename}')
+          EOF
+
+  package:
+    name: Package Flashable Zip
+    needs: [build-rust, build-sysdaemon, build-manager]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Determine Build Type
+        id: build_type
+        run: |
+          V_TYPE=$(cat version_type | tr -d '\n\r ')
+          echo "V_TYPE=$V_TYPE" >> $GITHUB_ENV
+          if [ "$V_TYPE" == "experimental" ]; then
+            echo "APK_SUBDIR=debug" >> $GITHUB_ENV
+          else
+            echo "APK_SUBDIR=release" >> $GITHUB_ENV
+          fi
+          echo "Build mode set to: $V_TYPE"
+
+      - name: Download Daemon
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-archdaemon
+          path: archdaemon/target
+
+      - name: Download Binder Monitor
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-sysdaemon
+          path: sysdaemon/target
+
+      - name: Download Manager APK
+        uses: actions/download-artifact@v4
+        with:
+          name: azenith-apk
+          path: manager/app/build/outputs/apk/${{ env.APK_SUBDIR }}
+
+      - name: Restore Executable Permissions
+        run: |
+          find archdaemon/target sysdaemon/target -type f -exec chmod +x {} +
+
+      - name: Compile Flashable Zip
+        id: compileZip
+        run: bash .github/scripts/compile_zip.sh
+
+      - name: Upload To Telegram
+        env:
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          COMMIT_URL: ${{ github.event.head_commit.url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: AZenith
+        run: |
+          if [ -n "$CHAT_ID" ] && [ -n "$BOT_TOKEN" ]; then
+            export VERSION=$(git rev-list --count HEAD)
+            bash .github/scripts/telebot.sh "${{ steps.compileZip.outputs.zipName }}"
+          else
+            echo "Telegram bot token or chatid is undefined!"
+            exit 1
+          fi
