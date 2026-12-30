@@ -535,14 +535,23 @@ fn handle_rpc_write_cmd(path: &str, cmd: &str) -> bool {
         return false;
     }
     let payload = format!("{trimmed}\n");
-    let tmp = format!("{path}.rpc.tmp");
-    if fs::write(&tmp, &payload).is_ok() {
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-        if fs::rename(&tmp, path).is_ok() {
-            return true;
+    // Write in place: the daemon holds an inotify watch on this exact inode.
+    // A tmp-file + rename swap replaces the inode, which fires IN_DELETE_SELF
+    // on the watched one and silently detaches the watch, so the command the
+    // app just sent would never be read back. Truncate + write keeps the
+    // watched inode alive and delivers IN_CLOSE_WRITE as expected.
+    match fs::OpenOptions::new().write(true).truncate(true).open(path) {
+        Ok(mut f) => {
+            use std::io::Write;
+            if f.write_all(payload.as_bytes()).is_ok() {
+                let _ = f.flush();
+                return true;
+            }
         }
-        let _ = fs::remove_file(&tmp);
+        Err(_) => {}
     }
+    // Fall back to a plain write when the file cannot be opened for truncate
+    // (missing, or replaced by someone else since boot).
     fs::write(path, &payload).is_ok()
 }
 

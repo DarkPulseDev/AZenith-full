@@ -38,6 +38,23 @@ pub fn chmod(path: &str, mode: u32) -> bool {
     }
 }
 
+/// Nodes that some kernels compile as read-only workqueue/CPU parameters.
+///
+/// The file mode still says 0644 and chmod succeeds, but the write returns
+/// EIO because the value was fixed at kernel build time. Attempting them on
+/// every profile switch only fills the log with warnings, so they are skipped
+/// before the chmod + write dance even starts.
+const READ_ONLY_NODES: [&str; 4] = [
+    "/sys/module/workqueue/parameters/power_efficient",
+    "/sys/module/workqueue/parameters/disable_numa",
+    "/sys/module/workqueue/parameters/ignore_unicore",
+    "/sys/module/workqueue/parameters/disable_timer_migration",
+];
+
+fn is_read_only_node(path: &str) -> bool {
+    READ_ONLY_NODES.iter().any(|n| *n == path)
+}
+
 pub fn write_unlock_core(value: &str, path_str: &str, lock: bool) {
     let path = Path::new(path_str);
     let parent_name = path.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
@@ -45,6 +62,13 @@ pub fn write_unlock_core(value: &str, path_str: &str, lock: bool) {
     let pathname = if parent_name.is_empty() { file_name.into_owned() } else { format!("{}/{}", parent_name, file_name) };
 
     if !path.exists() { return; }
+
+    // Kernel-fixed parameters: the write would fail with EIO no matter what
+    // the mode says, so skip before touching the node at all.
+    if is_read_only_node(path_str) {
+        log_debug("prop", &format!("skip path=/{} reason=kernel_fixed", pathname));
+        return;
+    }
 
     // chmod may silently fail on nodes that the kernel keeps read-only (e.g.
     // scaling_governor on some Qualcomm kernels). In that case there is no

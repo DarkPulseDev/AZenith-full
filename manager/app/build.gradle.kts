@@ -22,8 +22,8 @@ android {
         applicationId = "zx.azenith"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3577
+        versionName = "5.6.1 (3577-5ef51406-MoonShot)"
         vectorDrawables.useSupportLibrary = true
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
         ndk {

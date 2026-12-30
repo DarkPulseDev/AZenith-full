@@ -20,4 +20,4 @@
 //! git count/hash before `cargo ndk build`, so `check_module_version`
 //! can diff the daemon against `module.prop` exactly.
 
-pub const FULL_VERSION: &str = "1.0.0";
+pub const FULL_VERSION: &str = "5.6.1 (3577-5ef51406-MoonShot)";

@@ -98,6 +98,8 @@ import zx.azenith.ui.util.getSupportedRefreshRates
 import zx.azenith.ui.util.isMultiRefreshRateSupported
 import zx.azenith.ui.util.getSupportedDownscaleFactors
 import zx.azenith.ui.util.getSupportedFpsTargets
+import zx.azenith.ui.util.fpsTargetIndex
+import zx.azenith.ui.util.isFpsTargetOverride
 import zx.azenith.ui.util.DebugUtils
 import zx.azenith.ui.util.ConfigUtils
 import zx.azenith.ui.component.ExpressiveSliderItem
@@ -503,8 +505,7 @@ fun AppSettingsScreen(
                                     )
                                 }
                                 add {
-                                    val currentFpsIndex = rawFpsSteps.indexOf(displayConfig.resolution_fps)
-                                        .coerceAtLeast(0)
+                                    val currentFpsIndex = fpsTargetIndex(rawFpsSteps, displayConfig.resolution_fps)
                                     var fpsSliderPos by remember(displayConfig.resolution_fps) {
                                         mutableStateOf(currentFpsIndex.toFloat())
                                     }
@@ -674,7 +675,7 @@ private fun countActiveOverrides(
     if (!cfg.renderer.equals("default", ignoreCase = true)) count++
     if (isGameApp && !cfg.resolution_downscale.equals("default", ignoreCase = true)) {
         count++
-        if (!cfg.resolution_fps.equals("60", ignoreCase = true) && !cfg.resolution_fps.equals("default", ignoreCase = true)) {
+        if (isFpsTargetOverride(cfg.resolution_fps)) {
             count++
         }
     }

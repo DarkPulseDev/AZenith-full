@@ -52,6 +52,11 @@ fun getSupportedDownscaleFactors(): List<String> {
  * Generates FPS target steps up to the device's max supported refresh rate.
  * On SDK <= 33, limits to GameManagerService's allowlist {30, 40, 45, 60, 90, 120}.
  * On SDK > 33, generates multiples of 30 up to maxRefreshRate.
+ *
+ * Always leads with the neutral "default" row. Without it indexOf("default")
+ * returns -1, the slider collapses to position 0, and the badge paints the
+ * first numeric step -- which reads back as 30fps on a 120Hz panel even
+ * though the stored config never asked for 30.
  */
 @Suppress("DEPRECATION")
 fun getSupportedFpsTargets(context: Context): List<String> {
@@ -60,16 +65,37 @@ fun getSupportedFpsTargets(context: Context): List<String> {
         .maxOf { it.refreshRate }
         .toInt()
 
-    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.TIRAMISU) {
-        val steps = LEGACY_FPS_STEPS.filter { it <= maxRefreshRate }.map { it.toString() }
-        return steps.ifEmpty { listOf("60") }
+    val steps: List<String> = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.TIRAMISU) {
+        LEGACY_FPS_STEPS.filter { it <= maxRefreshRate }.map { it.toString() }
+            .ifEmpty { listOf("60") }
+    } else {
+        buildList {
+            var fps = 30
+            while (fps <= maxRefreshRate) {
+                add(fps.toString())
+                fps += 30
+            }
+        }
     }
-
-    val steps = mutableListOf<String>()
-    var fps = 30
-    while (fps <= maxRefreshRate) {
-        steps.add(fps.toString())
-        fps += 30
-    }
-    return steps
+    return listOf("default") + steps
 }
+
+/**
+ * Slider position for a stored FPS target. Falls back to the neutral row
+ * rather than index 0 so an unknown or legacy value never masquerades as
+ * the lowest supported rate.
+ */
+fun fpsTargetIndex(steps: List<String>, value: String?): Int {
+    val hit = steps.indexOf(value)
+    if (hit >= 0) return hit
+    val neutral = steps.indexOf("default")
+    return if (neutral >= 0) neutral else 0
+}
+
+/**
+ * Whether a stored FPS target is worth counting as a user override.
+ * "60" is the historical default that older builds wrote unconditionally,
+ * so it only counts once downscaling is actually enabled elsewhere.
+ */
+fun isFpsTargetOverride(value: String?): Boolean =
+    value != null && value != "60" && value != "default"

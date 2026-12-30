@@ -223,6 +223,9 @@ pub struct Session {
 pub struct Recorder {
     pub active: Option<Session>,
     last_cmd_millis: i64,
+    /// Previous command text, so the debounce only drops a repeated command
+    /// and never a legitimate start-then-stop pair.
+    last_cmd: String,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -245,7 +248,7 @@ pub fn read_int(path: impl AsRef<Path>) -> Option<i64> {
 
 impl Recorder {
     pub fn new() -> Self {
-        Self { active: None, last_cmd_millis: 0 }
+        Self { active: None, last_cmd_millis: 0, last_cmd: String::new() }
     }
 
     /// Reset record_state to "idle" if the previous daemon left it saying
@@ -280,11 +283,16 @@ impl Recorder {
             return;
         }
         let now = now_ms();
-        if now - self.last_cmd_millis < CMD_DEBOUNCE_MS as i64 {
+        // The debounce exists to swallow the double-delivery of ONE tap (the
+        // watch event plus the immediate re-read after re-arming). Applying it
+        // to opposite commands turns a fast stop-after-start into a lost
+        // command, so only a repeat of the same command is debounced.
+        if cmd == self.last_cmd && now - self.last_cmd_millis < CMD_DEBOUNCE_MS as i64 {
             crate::log_debug!("recorder", "cmd debounce ignored cmd={}", cmd);
             return;
         }
         self.last_cmd_millis = now;
+        self.last_cmd = cmd.to_string();
 
         if cmd == "start" {
             self.start(ctx);
@@ -301,10 +309,17 @@ impl Recorder {
             return;
         }
 
+        // Recording is game-scoped only: a session without a focused game has no
+        // frame clock to sample and would litter frameratedata with desktop
+        // captures the user never asked for. Refuse loudly instead of silently.
         let pkg = match read_gameinfo_pkg() {
             Some(p) => p,
             None => {
-                crate::log_warn!("recorder", "start refused reason=no active game");
+                crate::log_warn!(
+                    "recorder",
+                    "start refused reason=no active game (open a game, then tap record)"
+                );
+                write_record_state("idle");
                 return;
             }
         };

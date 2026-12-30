@@ -344,9 +344,21 @@ fn retry_api_file_watches(inotify_fd: i32, ctx: &mut DaemonContext, rec: &mut Re
         }
     }
     if WD_REC_CMD.load(Ordering::Relaxed) < 0 {
+        // Re-arm unconditionally on the first pass: the record command is the
+        // user's own tap, so a missed watch is a silent feature outage. The
+        // backoff only stops repeated syscalls while the file is still absent.
         let now = now_millis();
-        if now.saturating_sub(LAST_REC_CMD_RETRY_MS.load(Ordering::Relaxed)) >= REC_CMD_RETRY_MS {
+        let absent = !std::path::Path::new(RECORD_CMD_PATH).exists();
+        if !absent
+            || now.saturating_sub(LAST_REC_CMD_RETRY_MS.load(Ordering::Relaxed)) >= REC_CMD_RETRY_MS
+        {
             LAST_REC_CMD_RETRY_MS.store(now, Ordering::Relaxed);
+            if absent {
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(RECORD_CMD_PATH);
+            }
             let wd = add_file_watch(inotify_fd, RECORD_CMD_PATH);
             WD_REC_CMD.store(wd, Ordering::Relaxed);
             if wd >= 0 {

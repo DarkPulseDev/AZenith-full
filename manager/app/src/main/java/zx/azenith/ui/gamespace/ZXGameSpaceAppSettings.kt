@@ -196,6 +196,8 @@ import zx.azenith.ui.util.getGameSpaceHomeWallpaper
 import zx.azenith.ui.util.getHomeWallpaperBlur
 import zx.azenith.ui.util.getSupportedDownscaleFactors
 import zx.azenith.ui.util.getSupportedFpsTargets
+import zx.azenith.ui.util.fpsTargetIndex
+import zx.azenith.ui.util.isFpsTargetOverride
 import zx.azenith.ui.util.getSupportedRefreshRates
 import zx.azenith.ui.util.isMultiRefreshRateSupported
 import zx.azenith.ui.util.isGameWallpaperEnabled
@@ -606,7 +608,7 @@ internal fun ZXGameSpaceAppSettingsOverlay(
                                             if (!cfg.renderer.equals("default", ignoreCase = true)) c++
                                             if (isGameApp && !cfg.resolution_downscale.equals("default", ignoreCase = true)) {
                                                 c++
-                                                if (!cfg.resolution_fps.equals("60", ignoreCase = true) && !cfg.resolution_fps.equals("default", ignoreCase = true)) c++
+                                                if (isFpsTargetOverride(cfg.resolution_fps)) c++
                                             }
                                             c
                                         }
@@ -1202,9 +1204,7 @@ internal fun ZXGameSpaceAppSettingsOverlay(
                                             var downscaleSliderPos by remember(displayConfig.resolution_downscale) {
                                                 mutableFloatStateOf(currentDownscaleIndex.toFloat())
                                             }
-                                            val currentFpsIndex = rawFpsSteps
-                                                .indexOf(displayConfig.resolution_fps)
-                                                .coerceAtLeast(0)
+                                            val currentFpsIndex = fpsTargetIndex(rawFpsSteps, displayConfig.resolution_fps)
                                             var fpsSliderPos by remember(displayConfig.resolution_fps) {
                                                 mutableFloatStateOf(currentFpsIndex.toFloat())
                                             }
